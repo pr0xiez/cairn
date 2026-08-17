@@ -1,0 +1,482 @@
+# =============================================================================
+# Cairn — default values
+# =============================================================================
+# Every setting maps onto an environment variable documented in
+# docs/configuration.md (src/config.ts is the source of truth). Anything the
+# chart does not model can be added with `env` (plain map) or `extraEnv`
+# (full Kubernetes env entries, e.g. valueFrom).
+#
+# Minimum viable install:
+#
+#   helm upgrade --install cairn deploy/helm/cairn -n cairn --create-namespace \
+#     --set baseUrl=https://cairn.example.com \
+#     --set image.repository=myacr.azurecr.io/cairn \
+#     --set secrets.secretKey=$(openssl rand -hex 32) \
+#     --set secrets.databaseUrl='postgres://cairn:...@pg.postgres.database.azure.com:5432/cairn?sslmode=require'
+# =============================================================================
+
+# Override the generated resource names. `fullnameOverride` replaces
+# "<release>-cairn" entirely; `nameOverride` only replaces the "cairn" part.
+nameOverride: ""
+fullnameOverride: ""
+
+# -----------------------------------------------------------------------------
+# Images
+# -----------------------------------------------------------------------------
+image:
+  # Built from the repository root Dockerfile, `--target server`.
+  # With the Bicep/deploy.sh path this is <acr-login-server>/cairn.
+  repository: cairn
+  # Defaults to .Chart.AppVersion when empty. Pin a real, immutable tag in
+  # production (a git SHA is ideal) — "latest" plus IfNotPresent will not roll.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+runnerImage:
+  # Built from the same Dockerfile, `--target runner`. Only used when
+  # `runners.enabled` is true.
+  repository: cairn-runner
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Only needed for private registries that are not wired to the cluster's
+# kubelet identity. With AKS + ACR the Bicep grants AcrPull to the kubelet
+# identity, so this stays empty.
+imagePullSecrets: []
+# - name: acr-creds
+
+# -----------------------------------------------------------------------------
+# Public URL (required)
+# -----------------------------------------------------------------------------
+# CAIRN_BASE_URL. Scheme + host, no trailing slash. This is what Cairn prints as
+# the clone URL, what it hands runners as the checkout remote, and what it
+# registers as the Entra ID redirect origin — it must be the address users and
+# runners actually reach, not the in-cluster service name.
+baseUrl: ""
+
+# -----------------------------------------------------------------------------
+# Service account & Azure workload identity
+# -----------------------------------------------------------------------------
+serviceAccount:
+  create: true
+  # Defaults to the fullname when empty. Must match the `subject` of the
+  # federated identity credential on the managed identity:
+  #   system:serviceaccount:<namespace>:<serviceAccountName>
+  name: "cairn"
+  annotations: {}
+  automountServiceAccountToken: true
+
+azure:
+  workloadIdentity:
+    # Adds the `azure.workload.identity/client-id` annotation to the
+    # ServiceAccount and the `azure.workload.identity/use: "true"` label to the
+    # pods, so the AKS webhook projects a federated token into the container.
+    # DefaultAzureCredential (Blob storage, passwordless Postgres, Key Vault)
+    # then authenticates without any secret.
+    enabled: true
+    # Client ID of the user-assigned managed identity (Bicep output
+    # `appIdentityClientId`).
+    clientId: ""
+
+  # Entra tenant ID. Only used to default `keyVault.tenantId`; the sign-in
+  # tenant is `auth.entra.tenantId`.
+  tenantId: ""
+
+  # Blob storage for CI job logs (AZURE_STORAGE_ACCOUNT / AZURE_STORAGE_CONTAINER).
+  # Leave the account empty to keep logs on the PersistentVolume instead.
+  storageAccount: ""
+  storageContainer: "cairn"
+
+  postgres:
+    # DATABASE_AZURE_AD_AUTH — passwordless Postgres. The user in
+    # `secrets.databaseUrl` must be the Entra principal name created on the
+    # server (see deploy/README.md); its password is ignored and an access token
+    # is fetched instead.
+    aadAuth: false
+
+  # AZURE_TOKEN_CREDENTIALS — optionally narrows DefaultAzureCredential's chain
+  # (used for Blob storage and passwordless PostgreSQL). Leave empty for the
+  # default chain, which picks up the workload identity on AKS. Sign-in uses
+  # separate CAIRN_ENTRA_* variables, so it never interferes with this.
+  # Valid values: "" (default chain), prod, dev, WorkloadIdentityCredential,
+  # ManagedIdentityCredential, EnvironmentCredential, AzureCliCredential.
+  tokenCredentials: ""
+
+# -----------------------------------------------------------------------------
+# Authentication & access
+# -----------------------------------------------------------------------------
+auth:
+  # CAIRN_ALLOW_REGISTRATION — self-service sign-up. The first ever user is
+  # always allowed and becomes an administrator.
+  allowRegistration: true
+  # CAIRN_ALLOW_ANONYMOUS_READ — let signed-out visitors read public repos
+  # (web + `git clone`).
+  allowAnonymousRead: false
+  # CAIRN_ALLOW_ORG_CREATION — false restricts creating organizations to admins.
+  allowOrgCreation: true
+
+  entra:
+    # "Sign in with Microsoft" (OIDC authorization code + PKCE). Requires an app
+    # registration whose redirect URI is <baseUrl>/login/azure/callback, with ID
+    # tokens enabled and a client secret. See deploy/README.md.
+    #
+    # The client secret is NOT set here — put it in `secrets.entraClientSecret`
+    # or in the CAIRN_ENTRA_CLIENT_SECRET key of `existingSecret`/Key Vault. All three
+    # of tenantId, clientId and the secret must be present or Cairn silently
+    # leaves Microsoft sign-in disabled.
+    enabled: false
+    tenantId: ""
+    clientId: ""
+    # CAIRN_ENTRA_AUTO_CREATE — provision a Cairn account on first sign-in.
+    autoCreate: true
+    # CAIRN_ENTRA_ALLOWED_DOMAINS — restrict sign-in to these email domains.
+    allowedDomains: []
+    # - example.com
+    # CAIRN_ENTRA_ADMIN_GROUP_ID — members of this Entra group become site admins.
+    # Requires the `groups` claim in the app registration's token configuration.
+    adminGroupId: ""
+
+# Bootstrap site administrator, created (or promoted) at every startup.
+# Leave `username` empty to skip and instead let the first self-registered user
+# become the admin. "admin" is a reserved username — use something else.
+admin:
+  username: ""
+  email: ""
+  # Password goes in `secrets.adminPassword` (CAIRN_ADMIN_PASSWORD).
+
+# -----------------------------------------------------------------------------
+# Secrets
+# -----------------------------------------------------------------------------
+# Use ONE of:
+#   * existingSecret — the name of a Secret you manage yourself (recommended);
+#   * secrets.* below — the chart renders a Secret (values land in your Helm
+#     release history, so avoid this for anything long-lived);
+#   * keyVault.* — Azure Key Vault via the Secrets Store CSI driver.
+#
+# The Secret may define any subset of these keys; each is optional:
+#   CAIRN_SECRET_KEY, DATABASE_URL, CAIRN_ENTRA_CLIENT_SECRET,
+#   AZURE_STORAGE_CONNECTION_STRING, CAIRN_ADMIN_PASSWORD
+existingSecret: ""
+
+secrets:
+  # CAIRN_SECRET_KEY — 64 hex chars: `openssl rand -hex 32`.
+  # Signs CSRF/OIDC state, encrypts CI secrets at rest and derives job tokens.
+  # If unset, Cairn generates one into /data/secret.key on first boot; that is
+  # fine for a single PV but you should set it explicitly. Rotating it makes
+  # existing encrypted CI secrets unreadable.
+  secretKey: ""
+  # DATABASE_URL — e.g.
+  #   postgres://cairn:PASSWORD@pg-cairn.postgres.database.azure.com:5432/cairn?sslmode=require
+  # With `azure.postgres.aadAuth: true` leave the password out entirely and put
+  # the Entra principal name in the user position:
+  #   postgres://cairn-app@pg-cairn.postgres.database.azure.com:5432/cairn?sslmode=require
+  # Leave empty to run the embedded PGlite database on the PV (evaluation only).
+  databaseUrl: ""
+  # CAIRN_ENTRA_CLIENT_SECRET — Entra ID sign-in app registration secret.
+  entraClientSecret: ""
+  # AZURE_STORAGE_CONNECTION_STRING — alternative to workload identity for Blob.
+  storageConnectionString: ""
+  # CAIRN_ADMIN_PASSWORD — bootstrap admin password (with `admin.username`).
+  adminPassword: ""
+
+# -----------------------------------------------------------------------------
+# Azure Key Vault (Secrets Store CSI driver)
+# -----------------------------------------------------------------------------
+# Requires the AKS add-on `azureKeyvaultSecretsProvider` (the Bicep enables it)
+# and the app identity holding "Key Vault Secrets User" on the vault.
+#
+# The CSI volume is mounted read-only on the Cairn pod at /mnt/secrets-store and
+# the driver syncs the mapped values into a Kubernetes Secret, which the pod
+# consumes with envFrom. That Secret is listed *after* `existingSecret`, so a
+# key present in both wins from Key Vault.
+keyVault:
+  enabled: false
+  # Key Vault name (not the URI).
+  name: ""
+  # Defaults to `azure.tenantId`.
+  tenantId: ""
+  # Client ID of the workload identity allowed to read the vault. Defaults to
+  # `azure.workloadIdentity.clientId`.
+  clientId: ""
+  # Name of the Kubernetes Secret the driver creates. Defaults to
+  # "<fullname>-keyvault".
+  secretName: ""
+  # Map of environment variable name -> Key Vault secret object name.
+  # Delete the lines you do not store in the vault.
+  secrets:
+    CAIRN_SECRET_KEY: cairn-secret-key
+    DATABASE_URL: cairn-database-url
+    # CAIRN_ENTRA_CLIENT_SECRET: cairn-entra-client-secret
+    # AZURE_STORAGE_CONNECTION_STRING: cairn-storage-connection-string
+    # CAIRN_ADMIN_PASSWORD: cairn-admin-password
+
+# -----------------------------------------------------------------------------
+# CI tuning (all map to CAIRN_* variables)
+# -----------------------------------------------------------------------------
+ci:
+  # Seconds a runner's job long-poll is held open. Must stay below the ingress
+  # read timeout (`ingress.proxyReadTimeout`, 600s by default) or runners will
+  # see truncated requests.
+  longPollSeconds: 25
+  # In-progress jobs with no heartbeat for this long are failed ("runner lost").
+  jobHeartbeatTimeoutSeconds: 120
+  # Runners silent for this long are shown as offline.
+  runnerOfflineSeconds: 90
+  # Job timeout when a workflow does not set `timeout-minutes`.
+  defaultJobTimeoutMinutes: 60
+  # Largest blob rendered inline in the file viewer (bytes).
+  maxRenderBytes: 1048576
+
+# -----------------------------------------------------------------------------
+# Logging
+# -----------------------------------------------------------------------------
+log:
+  # debug | info | warn | error. JSON lines on stderr.
+  level: info
+  # CAIRN_REQUEST_LOG — one log line per HTTP request.
+  requestLog: true
+
+# -----------------------------------------------------------------------------
+# Extra environment
+# -----------------------------------------------------------------------------
+# Plain values, rendered into the ConfigMap. Anything here overrides the keys
+# the chart generates, so it is also the escape hatch for settings the chart
+# does not model yet.
+env: {}
+#   CAIRN_REPOS_DIR: /data/repos
+
+# Full Kubernetes env entries on the server container (valueFrom, fieldRef, ...).
+extraEnv: []
+# - name: CAIRN_MAX_RENDER_BYTES
+#   valueFrom:
+#     configMapKeyRef: { name: my-tuning, key: max-render }
+
+# -----------------------------------------------------------------------------
+# Persistence (/data — bare git repositories, merge scratch, secret.key)
+# -----------------------------------------------------------------------------
+persistence:
+  # false uses an emptyDir: every restart loses all repositories. Dev only.
+  enabled: true
+  # AKS built-ins: managed-csi (Standard SSD), managed-csi-premium (Premium SSD).
+  # Premium is the right default — git is latency-sensitive and packfile writes
+  # on a Standard SSD are noticeably slower.
+  storageClass: "managed-csi-premium"
+  size: 100Gi
+  accessModes:
+    - ReadWriteOnce
+  annotations: {}
+  # Use a PVC you created yourself instead of the StatefulSet's
+  # volumeClaimTemplate (e.g. one restored from a disk snapshot).
+  existingClaim: ""
+
+# -----------------------------------------------------------------------------
+# Service
+# -----------------------------------------------------------------------------
+service:
+  type: ClusterIP
+  # In-cluster port; the container always listens on 3000.
+  port: 80
+  annotations: {}
+
+# -----------------------------------------------------------------------------
+# Ingress
+# -----------------------------------------------------------------------------
+ingress:
+  enabled: true
+  # The AKS "application routing" managed NGINX add-on
+  # (ingressProfile.webAppRouting.enabled in the Bicep). Use "nginx" for a
+  # self-installed ingress-nginx.
+  className: "webapprouting.kubernetes.azure.com"
+  # Defaults to the host part of `baseUrl`.
+  host: ""
+  path: /
+  pathType: Prefix
+
+  # Git-friendly NGINX defaults. `git push` of a large repository is a single
+  # unbuffered POST that can run for minutes and exceed any body limit.
+  proxyBodySize: "0"      # unlimited (default is 1m — a 1m limit breaks pushes)
+  proxyReadTimeout: "600" # > ci.longPollSeconds, and long enough for big packs
+  proxySendTimeout: "600"
+
+  # Merged in last, so you can override any of the above.
+  annotations: {}
+
+  tls:
+    enabled: false
+    secretName: cairn-tls
+    # With cert-manager: the ClusterIssuer to request the certificate from
+    # (adds the cert-manager.io/cluster-issuer annotation). Leave empty and
+    # pre-create `secretName` yourself to bring your own certificate.
+    clusterIssuer: ""
+
+# -----------------------------------------------------------------------------
+# Resources & scheduling
+# -----------------------------------------------------------------------------
+# Cairn forks `git` for every clone/fetch/push, so CPU headroom matters more
+# than memory. No CPU limit by default: throttling a `git pack-objects` mid-push
+# is worse than borrowing a burst.
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    memory: 2Gi
+
+# Probes. /healthz is liveness (always 200 once listening); /readyz checks the
+# database. The startup probe covers first-boot migrations and PGlite init.
+probes:
+  startup:
+    enabled: true
+    periodSeconds: 5
+    failureThreshold: 60   # up to 5 minutes to become live
+    timeoutSeconds: 3
+  readiness:
+    enabled: true
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+  liveness:
+    enabled: true
+    periodSeconds: 20
+    timeoutSeconds: 5
+    failureThreshold: 6
+
+# Long enough to finish in-flight git pushes and let the server close cleanly.
+terminationGracePeriodSeconds: 60
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000        # the image's `node` user
+  runAsGroup: 1000
+  fsGroup: 1000          # makes the mounted PV writable
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: ["ALL"]
+  # git and node need a writable /tmp; everything else Cairn writes goes to
+  # /data. Set true only if you also mount an emptyDir at /tmp.
+  readOnlyRootFilesystem: false
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+
+# PodDisruptionBudget. Cairn runs one replica, so `minAvailable: 1` would block
+# every node drain — leave this off unless you know you want that, and prefer
+# `maxUnavailable: 1` (which permits voluntary eviction).
+pdb:
+  enabled: false
+  maxUnavailable: 1
+  minAvailable: ""
+
+# Prometheus Operator ServiceMonitor for GET /metrics (job/run/runner counts).
+# Ignored unless the ServiceMonitor CRD is installed in the cluster.
+serviceMonitor:
+  enabled: false
+  # Extra labels — set these to whatever your Prometheus `serviceMonitorSelector`
+  # matches (e.g. release: kube-prometheus-stack).
+  labels: {}
+  interval: 30s
+  scrapeTimeout: 10s
+  path: /metrics
+
+# -----------------------------------------------------------------------------
+# In-cluster CI runners (optional)
+# -----------------------------------------------------------------------------
+# A Deployment of cairn-runner pods that register themselves on boot and poll
+# for jobs. Job steps execute *inside* these pods with the tools baked into the
+# runner image (git, node, bash, curl, jq, python3) — there is NO Docker daemon,
+# so `docker build` steps will fail. For image builds use kaniko or buildah in a
+# step, or register a VM runner outside the cluster (see deploy/README.md).
+#
+# Two things to know before enabling:
+#   1. Registration tokens are minted in Settings -> Runners and expire after
+#      ONE HOUR. They stay valid for repeated use inside that hour, but a pod
+#      that (re)starts later with an empty work volume cannot register and will
+#      crash-loop. Refresh the secret, or give runners a persistent volume.
+#   2. Every pod restart registers a NEW runner record; the previous one shows
+#      as offline after `ci.runnerOfflineSeconds` and can be deleted in the UI.
+runners:
+  enabled: false
+  replicas: 2
+
+  # Extra labels workflows can target with `runs-on:`. "self-hosted", "linux"
+  # and the architecture are always added by the runner itself.
+  labels:
+    - k8s
+
+  # Server URL the runners register against. Defaults to the in-cluster service
+  # (http://<fullname>:<service.port>).
+  #
+  # CAVEAT: on registration the server replies with its own CAIRN_BASE_URL and
+  # the runner stores *that* as its endpoint; job payloads also carry
+  # baseUrl-derived clone URLs. So runner pods must be able to resolve and reach
+  # `baseUrl` anyway. If cluster egress cannot loop back through the ingress,
+  # set this to the public URL and make sure DNS resolves inside the cluster
+  # (or add a hostAliases entry / CoreDNS rewrite to the ingress-controller IP).
+  serverUrl: ""
+
+  # Registration token. Either reference a Secret you manage...
+  registrationTokenSecret:
+    name: ""
+    key: CAIRN_REGISTRATION_TOKEN
+  # ...or paste one here and let the chart create the Secret (ends up in the Helm
+  # release history — fine for a token that expires in an hour).
+  registrationToken: ""
+
+  # Work volume (runner.json + _work checkouts), mounted at
+  # /home/runner/.cairn-runner.
+  #   emptyDir   — a restarted pod registers again (needs a live token).
+  #   persistent — one ReadWriteOnce PVC so runner.json survives restarts.
+  #                Only valid with replicas: 1; the chart refuses more, because
+  #                every pod would share one runner identity and one checkout
+  #                directory.
+  workVolume:
+    type: emptyDir
+    # emptyDir: ephemeral-storage limit. persistent: the PVC size.
+    sizeLimit: 20Gi
+    # Only for type: persistent.
+    storageClass: ""
+
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      memory: 4Gi
+
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1001      # the image's `runner` user
+    runAsGroup: 1001
+    fsGroup: 1001
+    seccompProfile:
+      type: RuntimeDefault
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+    readOnlyRootFilesystem: false
+
+  # Extra plain env for job steps and the runner itself.
+  env: {}
+  extraEnv: []
+
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  # Runner pods do not need Azure workload identity by default. Enable this to
+  # give job steps the app identity's Azure access (they will be able to read
+  # anything it can — think about that first).
+  workloadIdentity: false
+  terminationGracePeriodSeconds: 300

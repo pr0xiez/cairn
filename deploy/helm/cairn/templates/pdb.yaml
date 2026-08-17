@@ -1,0 +1,23 @@
+{{- if .Values.pdb.enabled }}
+{{- /*
+Cairn is a single replica, so a PDB is about *voluntary* disruption only
+(node drains, cluster upgrades). `maxUnavailable: 1` lets a drain evict the pod
+and have it rescheduled; `minAvailable: 1` would block the drain forever.
+*/}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "cairn.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cairn.labels" . | nindent 4 }}
+spec:
+  {{- if .Values.pdb.minAvailable }}
+  minAvailable: {{ .Values.pdb.minAvailable }}
+  {{- else }}
+  maxUnavailable: {{ .Values.pdb.maxUnavailable }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "cairn.selectorLabels" . | nindent 6 }}
+{{- end }}

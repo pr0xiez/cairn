@@ -1,0 +1,61 @@
+{{- if .Values.ingress.enabled }}
+{{- /*
+Defaults tuned for git over HTTP, then merged with `ingress.annotations` so your
+values always win:
+
+  proxy-body-size: 0        `git push` sends one POST that can be gigabytes;
+                            NGINX's 1m default rejects it with 413.
+  proxy-request-buffering: off
+                            do not spool the whole pack to disk before the
+                            server sees a byte.
+  proxy-read/send-timeout   must exceed ci.longPollSeconds (runner job polls are
+                            held open) and cover slow clone/push transfers.
+  proxy-http-version 1.1    keepalive for the streamed sideband responses.
+*/}}
+{{- $ann := dict
+  "nginx.ingress.kubernetes.io/proxy-body-size" (.Values.ingress.proxyBodySize | toString)
+  "nginx.ingress.kubernetes.io/proxy-read-timeout" (.Values.ingress.proxyReadTimeout | toString)
+  "nginx.ingress.kubernetes.io/proxy-send-timeout" (.Values.ingress.proxySendTimeout | toString)
+  "nginx.ingress.kubernetes.io/proxy-request-buffering" "off"
+  "nginx.ingress.kubernetes.io/proxy-buffering" "off"
+  "nginx.ingress.kubernetes.io/proxy-http-version" "1.1"
+}}
+{{- if and .Values.ingress.tls.enabled .Values.ingress.tls.clusterIssuer }}
+{{- $_ := set $ann "cert-manager.io/cluster-issuer" .Values.ingress.tls.clusterIssuer }}
+{{- end }}
+{{- range $k, $v := (.Values.ingress.annotations | default dict) }}
+{{- $_ := set $ann $k ($v | toString) }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "cairn.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cairn.labels" . | nindent 4 }}
+  annotations:
+    {{- toYaml $ann | nindent 4 }}
+spec:
+  {{- with .Values.ingress.className }}
+  # "webapprouting.kubernetes.azure.com" is the AKS application routing add-on
+  # (managed NGINX). Use "nginx" for a self-installed ingress-nginx.
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  {{- if .Values.ingress.tls.enabled }}
+  tls:
+    - hosts:
+        - {{ include "cairn.ingressHost" . | quote }}
+      secretName: {{ .Values.ingress.tls.secretName | quote }}
+  {{- end }}
+  rules:
+    - host: {{ include "cairn.ingressHost" . | quote }}
+      http:
+        paths:
+          - path: {{ .Values.ingress.path }}
+            pathType: {{ .Values.ingress.pathType }}
+            backend:
+              service:
+                name: {{ include "cairn.fullname" . }}
+                port:
+                  number: {{ .Values.service.port }}
+{{- end }}

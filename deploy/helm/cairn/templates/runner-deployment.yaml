@@ -1,0 +1,172 @@
+{{- if .Values.runners.enabled }}
+{{- if and (not .Values.runners.registrationToken) (not .Values.runners.registrationTokenSecret.name) }}
+{{- fail "runners.enabled is true — set runners.registrationToken (minted in Settings -> Runners) or runners.registrationTokenSecret.name" }}
+{{- end }}
+{{- if and (eq .Values.runners.workVolume.type "persistent") (gt (int .Values.runners.replicas) 1) }}
+{{- fail "runners.workVolume.type=persistent creates ONE shared claim: every pod would read the same runner.json (same runner identity and token) and check out into the same _work directory. Use it only with runners.replicas=1, or keep the emptyDir default." }}
+{{- end }}
+{{- /*
+In-cluster CI runners.
+
+They are a plain Deployment, not a StatefulSet: runners hold no durable state
+worth keeping (identity + token are re-created by registering again) and they
+scale horizontally — this is the part of Cairn you add capacity to.
+
+Read before enabling:
+  * job steps run INSIDE these pods with the runner image's tools. There is no
+    Docker daemon, so `docker build` fails. Use kaniko/buildah in a step, or a
+    VM runner (deploy/README.md).
+  * registration tokens expire after ONE HOUR. Pods that start later with an
+    empty work volume cannot register and will crash-loop with
+    "Invalid or expired registration token" — refresh the Secret, or give the
+    runners a persistent work volume so runner.json survives.
+  * every (re)start registers a NEW runner record; the old one goes offline
+    after ci.runnerOfflineSeconds and can be deleted in the UI.
+  * job steps see everything in this pod. Do not schedule runners next to
+    sensitive workloads, and think twice before enabling
+    runners.workloadIdentity (it hands job steps the app's Azure access).
+*/}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "cairn.runner.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cairn.runner.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.runners.replicas }}
+  {{- if eq .Values.runners.workVolume.type "persistent" }}
+  # The work volume is ReadWriteOnce, so the old pod has to release it before
+  # the replacement can attach — a rolling update would deadlock on Multi-Attach.
+  strategy:
+    type: Recreate
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "cairn.runner.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "cairn.runner.selectorLabels" . | nindent 8 }}
+        {{- if .Values.runners.workloadIdentity }}
+        azure.workload.identity/use: "true"
+        {{- end }}
+        {{- with .Values.runners.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.runners.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- if .Values.runners.workloadIdentity }}
+      serviceAccountName: {{ include "cairn.serviceAccountName" . }}
+      {{- end }}
+      # Job steps should not be able to talk to the Kubernetes API.
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.runners.podSecurityContext | nindent 8 }}
+      # Give a running job time to finish before the pod is killed.
+      terminationGracePeriodSeconds: {{ .Values.runners.terminationGracePeriodSeconds }}
+      containers:
+        - name: runner
+          image: {{ include "cairn.runnerImage" . | quote }}
+          imagePullPolicy: {{ .Values.runnerImage.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.runners.securityContext | nindent 12 }}
+          env:
+            - name: CAIRN_URL
+              value: {{ include "cairn.runnerServerUrl" . | quote }}
+            - name: CAIRN_REGISTRATION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cairn.runner.tokenSecretName" . }}
+                  key: {{ include "cairn.runner.tokenSecretKey" . }}
+            {{- with .Values.runners.labels }}
+            - name: CAIRN_RUNNER_LABELS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- range $k, $v := (.Values.runners.env | default dict) }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+            {{- with .Values.runners.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.runners.resources | nindent 12 }}
+          volumeMounts:
+            # runner.json (identity + token) and _work/<owner>/<repo> checkouts.
+            - name: work
+              mountPath: /home/runner/.cairn-runner
+      volumes:
+        - name: work
+          {{- if eq .Values.runners.workVolume.type "persistent" }}
+          persistentVolumeClaim:
+            claimName: {{ include "cairn.runner.fullname" . }}-work
+          {{- else if .Values.runners.workVolume.sizeLimit }}
+          emptyDir:
+            sizeLimit: {{ .Values.runners.workVolume.sizeLimit | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+      {{- with .Values.runners.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.runners.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.runners.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- if and (.Values.runners.registrationToken) (not .Values.runners.registrationTokenSecret.name) }}
+---
+{{- /*
+Chart-managed registration token. It ends up in the Helm release history — an
+acceptable trade for a credential that expires in an hour, but prefer
+`runners.registrationTokenSecret.name` for anything you keep around.
+*/}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "cairn.runner.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cairn.runner.labels" . | nindent 4 }}
+type: Opaque
+stringData:
+  {{ include "cairn.runner.tokenSecretKey" . }}: {{ .Values.runners.registrationToken | quote }}
+{{- end }}
+{{- if eq .Values.runners.workVolume.type "persistent" }}
+---
+{{- /*
+A single-replica runner's work volume, so that runner.json (its identity and
+token) survives restarts and the pod does not need a fresh registration token.
+ReadWriteOnce is right here — the guard above refuses replicas > 1 because they
+would all share one identity and one checkout directory.
+*/}}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "cairn.runner.fullname" . }}-work
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cairn.runner.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- with .Values.runners.workVolume.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.runners.workVolume.sizeLimit | default "20Gi" | quote }}
+{{- end }}
+{{- end }}

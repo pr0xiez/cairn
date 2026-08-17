@@ -1,0 +1,69 @@
+{{- /*
+Non-secret environment. Consumed with envFrom, so every value must be a string.
+Keys are collected into a dict first: that keeps the output deterministic
+(range over a map is sorted) and lets `.Values.env` override anything the chart
+generates without emitting a duplicate YAML key.
+*/}}
+{{- $d := dict }}
+{{- $_ := set $d "PORT" "3000" }}
+{{- $_ := set $d "HOST" "0.0.0.0" }}
+{{- $_ := set $d "CAIRN_BASE_URL" (include "cairn.baseUrl" .) }}
+{{- $_ := set $d "CAIRN_DATA_DIR" "/data" }}
+{{- $_ := set $d "CAIRN_LOG_LEVEL" .Values.log.level }}
+{{- $_ := set $d "CAIRN_REQUEST_LOG" .Values.log.requestLog }}
+{{- $_ := set $d "CAIRN_ALLOW_REGISTRATION" .Values.auth.allowRegistration }}
+{{- $_ := set $d "CAIRN_ALLOW_ANONYMOUS_READ" .Values.auth.allowAnonymousRead }}
+{{- $_ := set $d "CAIRN_ALLOW_ORG_CREATION" .Values.auth.allowOrgCreation }}
+{{- /* Numbers go through int64: Helm parses YAML ints as float64 and would print 1048576 as 1.048576e+06. */}}
+{{- $_ := set $d "CAIRN_LONG_POLL_SECONDS" (.Values.ci.longPollSeconds | int64) }}
+{{- $_ := set $d "CAIRN_JOB_HEARTBEAT_TIMEOUT_SECONDS" (.Values.ci.jobHeartbeatTimeoutSeconds | int64) }}
+{{- $_ := set $d "CAIRN_RUNNER_OFFLINE_SECONDS" (.Values.ci.runnerOfflineSeconds | int64) }}
+{{- $_ := set $d "CAIRN_DEFAULT_JOB_TIMEOUT_MINUTES" (.Values.ci.defaultJobTimeoutMinutes | int64) }}
+{{- $_ := set $d "CAIRN_MAX_RENDER_BYTES" (.Values.ci.maxRenderBytes | int64) }}
+{{- $_ := set $d "DATABASE_AZURE_AD_AUTH" .Values.azure.postgres.aadAuth }}
+
+{{- /* Blob storage. Setting AZURE_STORAGE_ACCOUNT is what flips CAIRN_STORAGE to azure. */}}
+{{- with .Values.azure.storageAccount }}
+{{- $_ := set $d "AZURE_STORAGE_ACCOUNT" . }}
+{{- $_ := set $d "AZURE_STORAGE_CONTAINER" $.Values.azure.storageContainer }}
+{{- end }}
+
+{{- /* Narrow DefaultAzureCredential's chain (see values.yaml: azure.tokenCredentials). */}}
+{{- with .Values.azure.tokenCredentials }}
+{{- $_ := set $d "AZURE_TOKEN_CREDENTIALS" . }}
+{{- end }}
+
+{{- /* Entra ID sign-in (tenant/client id are container env in the StatefulSet; secret in the Secret). */}}
+{{- if .Values.auth.entra.enabled }}
+{{- $_ := set $d "CAIRN_ENTRA_AUTO_CREATE" .Values.auth.entra.autoCreate }}
+{{- with .Values.auth.entra.allowedDomains }}
+{{- $_ := set $d "CAIRN_ENTRA_ALLOWED_DOMAINS" (join "," .) }}
+{{- end }}
+{{- with .Values.auth.entra.adminGroupId }}
+{{- $_ := set $d "CAIRN_ENTRA_ADMIN_GROUP_ID" . }}
+{{- end }}
+{{- end }}
+
+{{- /* Bootstrap administrator (password comes from the Secret). */}}
+{{- with .Values.admin.username }}
+{{- $_ := set $d "CAIRN_ADMIN_USER" . }}
+{{- with $.Values.admin.email }}
+{{- $_ := set $d "CAIRN_ADMIN_EMAIL" . }}
+{{- end }}
+{{- end }}
+
+{{- /* User overrides last. */}}
+{{- range $k, $v := (.Values.env | default dict) }}
+{{- $_ := set $d $k $v }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "cairn.fullname" . }}-env
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cairn.labels" . | nindent 4 }}
+data:
+  {{- range $k, $v := $d }}
+  {{ $k }}: {{ $v | quote }}
+  {{- end }}

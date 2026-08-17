@@ -1,0 +1,54 @@
+{{- /*
+`helm test <release>` runs this pod, which checks that the Service answers on
+/healthz and that /readyz reports a live database.
+
+It reuses the Cairn image on purpose: no second registry to pull from (handy on
+clusters whose only allowed registry is your ACR), and no curl needed — Node's
+global fetch does the job.
+*/}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "cairn.fullname" . }}-test-connection
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cairn.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
+  containers:
+    - name: probe
+      image: {{ include "cairn.image" . | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      securityContext:
+        {{- toYaml .Values.securityContext | nindent 8 }}
+      env:
+        - name: TARGET
+          value: "http://{{ include "cairn.fullname" . }}:{{ .Values.service.port }}"
+      command:
+        - node
+        - -e
+        - |
+          const base = process.env.TARGET
+          const check = async (path) => {
+            const res = await fetch(base + path)
+            const body = (await res.text()).trim()
+            console.log(path + ' -> ' + res.status + ' ' + body)
+            if (!res.ok) throw new Error(path + ' returned ' + res.status)
+          }
+          ;(async () => {
+            await check('/healthz')
+            await check('/readyz')
+            console.log('cairn is serving at ' + base)
+          })().catch((err) => {
+            console.error(String(err && err.message ? err.message : err))
+            process.exit(1)
+          })

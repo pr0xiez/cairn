@@ -1,0 +1,48 @@
+{
+  "name": "cairn",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cairn — a self-hosted git forge with pull requests, issues, and CI on self-hosted runners. Built for Azure Kubernetes Service.",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "cairn": "src/server.ts",
+    "cairn-runner": "src/runner/cli.ts"
+  },
+  "scripts": {
+    "start": "node src/server.ts",
+    "dev": "node --watch src/server.ts",
+    "runner": "node src/runner/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "lint:ci": "biome ci .",
+    "lint:fix": "biome check --write .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "npm run lint:ci && npm run typecheck && npm run test",
+    "smoke": "node scripts/smoke.ts"
+  },
+  "dependencies": {
+    "@azure/identity": "^4.13.0",
+    "@azure/storage-blob": "^12.33.0",
+    "@electric-sql/pglite": "^0.5.5",
+    "@hono/node-server": "^2.1.1",
+    "hono": "^4.13.0",
+    "jose": "^6.2.0",
+    "marked": "^18.0.0",
+    "pg": "^8.23.0",
+    "yaml": "^2.9.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.5.0",
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.21.0",
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  }
+}

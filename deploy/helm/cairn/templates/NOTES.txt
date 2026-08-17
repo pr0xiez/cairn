@@ -1,0 +1,102 @@
+{{ .Chart.Name }} {{ .Chart.Version }} — release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}"
+
+  Base URL : {{ include "cairn.baseUrl" . }}
+  Image    : {{ include "cairn.image" . }}
+  Database : {{ if or .Values.secrets.databaseUrl .Values.existingSecret .Values.keyVault.enabled }}PostgreSQL (DATABASE_URL from {{ if .Values.keyVault.enabled }}Key Vault{{ else if .Values.existingSecret }}Secret/{{ .Values.existingSecret }}{{ else }}chart-managed Secret{{ end }}){{ else }}embedded PGlite on the PersistentVolume{{ end }}
+  Storage  : {{ if .Values.azure.storageAccount }}Azure Blob ({{ .Values.azure.storageAccount }}/{{ .Values.azure.storageContainer }}){{ else }}local, on the PersistentVolume{{ end }}
+  Repos    : {{ if .Values.persistence.enabled }}PersistentVolume{{ if .Values.persistence.existingClaim }} (existing claim {{ .Values.persistence.existingClaim }}){{ else }} ({{ .Values.persistence.size }}, storageClass {{ .Values.persistence.storageClass | default "cluster default" }}){{ end }}{{ else }}emptyDir — WILL BE LOST ON RESTART{{ end }}
+
+1. Watch it come up
+
+     kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ include "cairn.fullname" . }}
+     kubectl -n {{ .Release.Namespace }} logs -f statefulset/{{ include "cairn.fullname" . }}
+
+{{- if .Values.ingress.enabled }}
+
+2. Point DNS at the ingress controller, then open {{ include "cairn.baseUrl" . }}
+
+     kubectl get svc -n app-routing-system nginx -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
+
+   Create an A record for {{ include "cairn.ingressHost" . }} pointing at that IP.
+{{- if not .Values.ingress.tls.enabled }}
+
+   TLS is OFF. Git credentials and session cookies would cross the network in
+   clear text — enable it before anyone signs in:
+     --set ingress.tls.enabled=true --set ingress.tls.clusterIssuer=letsencrypt-prod
+{{- end }}
+{{- else }}
+
+2. No ingress. Reach it with a port-forward:
+
+     kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "cairn.fullname" . }} 8080:{{ .Values.service.port }}
+     open http://127.0.0.1:8080
+{{- end }}
+
+3. First sign-in
+{{- if .Values.admin.username }}
+
+   The bootstrap administrator "{{ .Values.admin.username }}" is created (or
+   promoted) on every start from CAIRN_ADMIN_USER / CAIRN_ADMIN_PASSWORD.
+{{- else }}
+
+   No bootstrap admin configured: the FIRST account to register becomes the site
+   administrator (registration is {{ if .Values.auth.allowRegistration }}open{{ else }}CLOSED — nobody can sign up; set admin.username/secrets.adminPassword or auth.allowRegistration=true{{ end }}).
+   Register yours now, then set auth.allowRegistration=false if this is a
+   private forge.
+{{- end }}
+
+4. Add a CI runner
+
+   In the UI: Settings -> Runners -> "New runner" gives you a registration token
+   (valid for one hour, reusable within that hour).
+{{- if .Values.runners.enabled }}
+
+   In-cluster runners are enabled ({{ .Values.runners.replicas }} replica(s)).
+   Rotate the token when it expires:
+
+     kubectl -n {{ .Release.Namespace }} create secret generic {{ include "cairn.runner.tokenSecretName" . }} \
+       --from-literal={{ include "cairn.runner.tokenSecretKey" . }}=<new-token> \
+       --dry-run=client -o yaml | kubectl apply -f -
+     kubectl -n {{ .Release.Namespace }} rollout restart deployment/{{ include "cairn.runner.fullname" . }}
+{{- else }}
+
+   Anywhere with Docker:
+
+     docker run -d --restart=always \
+       -e CAIRN_URL={{ include "cairn.baseUrl" . }} \
+       -e CAIRN_REGISTRATION_TOKEN=<token> \
+       -v cairn-runner:/home/runner/.cairn-runner \
+       {{ .Values.runnerImage.repository }}:{{ .Values.runnerImage.tag | default .Chart.AppVersion }}
+
+   Or in this cluster: --set runners.enabled=true --set runners.registrationToken=<token>
+{{- end }}
+
+5. Verify
+
+     helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+
+{{- if not .Values.persistence.enabled }}
+
+WARNING: persistence.enabled=false — every git repository lives in an emptyDir
+and is destroyed when the pod restarts. Never run like this outside a demo.
+{{- end }}
+{{- if and (not .Values.secrets.secretKey) (not .Values.existingSecret) (not .Values.keyVault.enabled) }}
+
+WARNING: no CAIRN_SECRET_KEY. Cairn generates one into /data/secret.key on
+first boot, which is fine while that volume lives, but you cannot restore into
+a fresh volume without it. Set secrets.secretKey (openssl rand -hex 32) and
+back it up — losing it makes stored CI secrets unreadable.
+{{- end }}
+{{- if and .Values.azure.workloadIdentity.enabled (not .Values.azure.workloadIdentity.clientId) }}
+
+WARNING: azure.workloadIdentity.enabled=true but no clientId, so the service
+account carries no identity and DefaultAzureCredential will fail. Set
+azure.workloadIdentity.clientId (Bicep output appIdentityClientId), or set
+azure.workloadIdentity.enabled=false.
+{{- end }}
+{{- if and .Values.ingress.enabled (gt (int .Values.ci.longPollSeconds) (int .Values.ingress.proxyReadTimeout)) }}
+
+WARNING: ci.longPollSeconds ({{ .Values.ci.longPollSeconds }}) exceeds the
+ingress read timeout ({{ .Values.ingress.proxyReadTimeout }}s). Runner job polls
+will be cut off by the proxy and every poll will look like a failure.
+{{- end }}

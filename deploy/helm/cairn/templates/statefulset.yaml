@@ -1,0 +1,212 @@
+{{- /*
+Cairn runs as a single-replica StatefulSet — deliberately, and it is not a knob:
+
+  * bare git repositories live on the PersistentVolume (ReadWriteOnce Azure
+    Disk); two pods cannot mount it, and two copies of a repository would
+    diverge on the first push;
+  * the CI scheduler holds runner long-polls in process and dispatches queued
+    jobs through an in-process event emitter, so a second replica would only
+    serve half the runners;
+  * sessions and CSRF are signed with CAIRN_SECRET_KEY, so failover is a pod
+    restart, not a load-balancing problem.
+
+A StatefulSet (rather than a Deployment) because its update strategy terminates
+the old pod before starting the new one — a Deployment rollout would try to
+attach the same ReadWriteOnce disk to two pods and stall on Multi-Attach.
+
+Scale vertically (`resources`) and scale the *runners* horizontally instead.
+*/}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "cairn.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cairn.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  serviceName: {{ include "cairn.fullname" . }}
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      {{- include "cairn.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "cairn.selectorLabels" . | nindent 8 }}
+        {{- if .Values.azure.workloadIdentity.enabled }}
+        azure.workload.identity/use: "true"
+        {{- end }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if and (not .Values.existingSecret) (include "cairn.hasInlineSecrets" .) }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "cairn.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      # Long enough for in-flight pushes/clones to finish and for the server's
+      # SIGTERM handler to close the database pool.
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      containers:
+        - name: cairn
+          image: {{ include "cairn.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 3000
+              protocol: TCP
+          {{- /*
+          Later sources win on duplicate keys, so Key Vault (when enabled)
+          overrides the chart/existing Secret, which overrides the ConfigMap.
+          */}}
+          envFrom:
+            - configMapRef:
+                name: {{ include "cairn.fullname" . }}-env
+            {{- if (include "cairn.hasSecret" .) }}
+            - secretRef:
+                name: {{ include "cairn.secretName" . }}
+            {{- end }}
+            {{- if .Values.keyVault.enabled }}
+            - secretRef:
+                name: {{ include "cairn.keyVaultSecretName" . }}
+            {{- end }}
+          {{- if or .Values.auth.entra.enabled .Values.extraEnv }}
+          env:
+            {{- if .Values.auth.entra.enabled }}
+            {{- /*
+            Sign-in settings use CAIRN_ENTRA_* names on purpose: the workload
+            identity webhook injects AZURE_CLIENT_ID / AZURE_TENANT_ID for the
+            managed identity, and DefaultAzureCredential reads those, so the app
+            registration used for user sign-in must never share their names.
+            */}}
+            - name: CAIRN_ENTRA_TENANT_ID
+              value: {{ required "auth.entra.tenantId is required when auth.entra.enabled" .Values.auth.entra.tenantId | quote }}
+            - name: CAIRN_ENTRA_CLIENT_ID
+              value: {{ required "auth.entra.clientId is required when auth.entra.enabled" .Values.auth.entra.clientId | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          {{- if .Values.probes.startup.enabled }}
+          # Covers first boot: schema migrations run before the server listens.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          {{- end }}
+          {{- if .Values.probes.readiness.enabled }}
+          # /readyz round-trips a query to PostgreSQL.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          {{- end }}
+          {{- if .Values.probes.liveness.enabled }}
+          # /healthz only proves the HTTP server is up — restarting the pod
+          # because the *database* blinked would make an outage worse.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            {{- if .Values.keyVault.enabled }}
+            # Mounting the CSI volume is what makes the driver fetch the vault
+            # objects and sync them into the Kubernetes Secret above.
+            - name: secrets-store
+              mountPath: /mnt/secrets-store
+              readOnly: true
+            {{- end }}
+      {{- if or (not .Values.persistence.enabled) .Values.persistence.existingClaim .Values.keyVault.enabled }}
+      volumes:
+        {{- if not .Values.persistence.enabled }}
+        # No persistence: repositories and the embedded database live in the
+        # node's local scratch space and vanish with the pod. Dev only.
+        - name: data
+          emptyDir: {}
+        {{- else if .Values.persistence.existingClaim }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.existingClaim }}
+        {{- end }}
+        {{- if .Values.keyVault.enabled }}
+        - name: secrets-store
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: {{ include "cairn.fullname" . }}-keyvault
+        {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if and .Values.persistence.enabled (not .Values.persistence.existingClaim) }}
+  # volumeClaimTemplates are IMMUTABLE: Kubernetes rejects an update to a
+  # StatefulSet that changes them. That is why only the stable selector labels
+  # go here — version labels would change on every chart bump and break
+  # `helm upgrade`. The same applies to persistence.annotations and .size: set
+  # them before the first install (a PVC is resized directly, not through here).
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "cairn.selectorLabels" . | nindent 10 }}
+        {{- with .Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- if .Values.persistence.storageClass }}
+        storageClassName: {{ .Values.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            # Growing this later is an in-place PVC expansion (the AKS
+            # managed-csi classes allow it); shrinking is not possible.
+            storage: {{ .Values.persistence.size | quote }}
+  {{- end }}

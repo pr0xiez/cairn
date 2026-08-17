@@ -1,0 +1,125 @@
+# =============================================================================
+# Cairn without Kubernetes — PostgreSQL + server + one CI runner.
+# =============================================================================
+# For a laptop, a single VM, or anywhere a whole AKS cluster is overkill.
+#
+#   cd deploy
+#   cp .env.example .env          # then edit it
+#   docker compose up -d          # postgres + cairn
+#   docker compose logs -f cairn
+#
+# Open http://cairn.local:3000 (see .env.example for the one-line /etc/hosts
+# entry) and register — the first account becomes the site administrator.
+#
+# Then, for CI:
+#   Settings -> Runners -> New runner, copy the token into .env, and
+#   docker compose --profile runner up -d
+#
+# Images are built from the repository root Dockerfile, so the first `up` takes
+# a couple of minutes.
+
+name: cairn
+
+services:
+  # ---------------------------------------------------------------------------
+  # PostgreSQL
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cairn}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-cairn}
+      # Cairn's migrations are plain SQL and locale-insensitive; this just keeps
+      # initdb quick and predictable.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # Cairn waits for nothing at boot, so let compose gate it instead.
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cairn} -d ${POSTGRES_DB:-cairn}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    # Not published: only the cairn container needs it. Add a ports mapping
+    # temporarily if you want to poke around with psql.
+
+  # ---------------------------------------------------------------------------
+  # Cairn server
+  # ---------------------------------------------------------------------------
+  cairn:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      target: server
+    image: cairn:local
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Must be the URL your browser AND the runner container both use — it
+      # becomes the clone URL and the runner's checkout remote. The network
+      # alias below makes the same name resolve inside the compose network.
+      CAIRN_BASE_URL: ${CAIRN_BASE_URL:-http://cairn.local:3000}
+      DATABASE_URL: postgres://${POSTGRES_USER:-cairn}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-cairn}?sslmode=disable
+      # openssl rand -hex 32. Without it Cairn generates one into the volume,
+      # which is fine until you need to restore into a fresh volume.
+      CAIRN_SECRET_KEY: ${CAIRN_SECRET_KEY:-}
+      CAIRN_LOG_LEVEL: ${CAIRN_LOG_LEVEL:-info}
+      CAIRN_ALLOW_REGISTRATION: ${CAIRN_ALLOW_REGISTRATION:-true}
+      CAIRN_ALLOW_ANONYMOUS_READ: ${CAIRN_ALLOW_ANONYMOUS_READ:-false}
+      # Optional bootstrap administrator (both must be set to take effect).
+      CAIRN_ADMIN_USER: ${CAIRN_ADMIN_USER:-}
+      CAIRN_ADMIN_PASSWORD: ${CAIRN_ADMIN_PASSWORD:-}
+      CAIRN_ADMIN_EMAIL: ${CAIRN_ADMIN_EMAIL:-}
+    ports:
+      - "${CAIRN_PORT:-3000}:3000"
+    volumes:
+      # Bare git repositories, merge scratch, object storage, secret.key.
+      - cairn-data:/data
+    networks:
+      default:
+        aliases:
+          # So the runner can reach the server by the same hostname that is in
+          # CAIRN_BASE_URL. Keep the two in step.
+          - ${CAIRN_HOSTNAME:-cairn.local}
+
+  # ---------------------------------------------------------------------------
+  # CI runner (profile: runner)
+  # ---------------------------------------------------------------------------
+  # Started only with `docker compose --profile runner up -d`, because it needs
+  # a registration token that does not exist until Cairn is running.
+  #
+  # Job steps run inside THIS container with its tools (git, node, bash, curl,
+  # jq, python3). There is no Docker daemon in it, so `docker build` steps fail;
+  # see deploy/README.md for the options.
+  runner:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      target: runner
+    image: cairn-runner:local
+    restart: unless-stopped
+    profiles: ["runner"]
+    depends_on:
+      - cairn
+    environment:
+      # Registration goes to the base URL so the token, the clone URL and the
+      # job callbacks all agree.
+      CAIRN_URL: ${CAIRN_BASE_URL:-http://cairn.local:3000}
+      CAIRN_REGISTRATION_TOKEN: ${CAIRN_REGISTRATION_TOKEN:?get one from Settings -> Runners (valid for one hour)}
+      CAIRN_RUNNER_NAME: ${CAIRN_RUNNER_NAME:-docker-runner}
+      CAIRN_RUNNER_LABELS: ${CAIRN_RUNNER_LABELS:-docker}
+    volumes:
+      # runner.json (identity + token) and the _work checkouts. Keeping this on
+      # a volume means a restart reuses the registration instead of needing a
+      # fresh token.
+      - runner-data:/home/runner/.cairn-runner
+
+volumes:
+  pgdata:
+  cairn-data:
+  runner-data:

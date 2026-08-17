@@ -1,0 +1,22 @@
+apiVersion: v2
+name: cairn
+description: Cairn — a self-hosted git forge (repositories over smart HTTP, pull requests, issues, CI on self-hosted runners) for Azure Kubernetes Service
+type: application
+
+# Chart version — bump on every change to the chart itself.
+version: 0.1.0
+# Default container image tag (image.tag overrides it).
+appVersion: "0.1.0"
+
+keywords:
+  - git
+  - forge
+  - pull-requests
+  - ci
+  - azure
+  - aks
+
+annotations:
+  # Cairn keeps bare git repositories on a ReadWriteOnce disk and holds CI job
+  # long-polls in process, so the server runs as a single replica by design.
+  cairn.dev/replicas: "1 (see templates/statefulset.yaml)"

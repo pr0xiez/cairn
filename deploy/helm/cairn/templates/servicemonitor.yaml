@@ -1,0 +1,30 @@
+{{- if .Values.serviceMonitor.enabled }}
+{{- /*
+Requires the Prometheus Operator CRDs (kube-prometheus-stack, or Azure Monitor
+managed Prometheus, which also understands ServiceMonitor). GET /metrics returns
+job/run/runner counts by status in Prometheus text format — it is unauthenticated,
+so keep the Service internal.
+*/}}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "cairn.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cairn.labels" . | nindent 4 }}
+    {{- with .Values.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  selector:
+    matchLabels:
+      {{- include "cairn.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: http
+      path: {{ .Values.serviceMonitor.path }}
+      interval: {{ .Values.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout }}
+{{- end }}

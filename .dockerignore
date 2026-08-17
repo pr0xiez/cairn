@@ -1,0 +1,44 @@
+# Keep the build context tiny: the image only needs package.json,
+# package-lock.json and src/. Everything below is either rebuilt inside the
+# image, is local state, or is documentation/tooling that must not end up in a
+# published layer.
+
+# Dependencies are installed inside the image with `npm ci --omit=dev`.
+# (Locally these are Windows/WSL builds — never copy them in.)
+node_modules
+**/node_modules
+
+# Local runtime state: bare repos, PGlite database, object storage, secret.key.
+data
+tmp
+coverage
+*.tsbuildinfo
+
+# Secrets and local overrides. `.env.example` is documentation only and is not
+# needed in the image either.
+.env
+.env.*
+
+# VCS and CI metadata.
+.git
+.gitignore
+.github
+.gitattributes
+
+# Editor / tooling noise.
+.vscode
+.idea
+.DS_Store
+*.log
+
+# Not needed at runtime: tests, deployment manifests, lint/test config.
+# (docs/ IS copied — the server renders it at /docs/*.)
+tests
+deploy
+scripts
+*.md
+biome.json
+vitest.config.ts
+tsconfig.json
+Dockerfile
+.dockerignore
